@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Model weights
+models/
+*.safetensors
+*.pth
+*.pt
+*.bin
+*.ckpt
+
+# Logs and generated runs
+*.log
+outputs/
+testcases/runs/
+
+# Test media not included in this snapshot
+testcases/images/
+testcases/presentation/
+testcases/audio/*.wav
+avatar_example.png
+数字人图片.zip
+
+# Local credentials/config
+.env
+configs/**/local.yaml
+configs/**/dev.yaml
+configs/**/*.local.yaml
+configs/**/*.dev.yaml
