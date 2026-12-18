@@ -264,3 +264,46 @@ cd testcases
 - 模型权重受上游许可和访问条件约束，本仓库不分发权重。
 - `Vidu-S3/` 保持上游的 Vidu S3 Community Model License 和第三方声明；使用前请阅读 [Vidu-S3/LICENSE](Vidu-S3/LICENSE) 与 [Vidu-S3/THIRD_PARTY_NOTICES.md](Vidu-S3/THIRD_PARTY_NOTICES.md)。
 - 测试报告中的主观结论来自单次运行和人工抽帧复核，不等同于多 seed 统计评测。
+
+
+---
+
+## A800 + Denos CPU INT8 T5Gemma 移植说明
+
+本目录在原有 A800/Vidu S3 Avatar Mini 快照基础上，移植了 Denos-S3 的 CPU INT8 T5Gemma 路径。权重位于 `models/`：
+
+```text
+models/
+├── avatar-mini/backbone/quantized/      # Vidu S3 官方 Mini INT8 backbone
+├── refiner/avatar/quantized/            # Vidu S3 官方 INT8 refiner
+├── lightvae/decoder.safetensors
+├── audio_vae/
+├── local/text_encoder/                  # ModelScope T5Gemma 原始 BF16 + encoder_int8.safetensors
+├── local/video_vae/Wan2.2_VAE.pth
+└── local/wav2vec/
+```
+
+### 关键改动
+
+- `Vidu-S3/engine/text_encoder/t5gemma.py`：加入 Denos 的逐行 INT8 打包、`_CpuInt8Embedding`、`_CpuInt8Linear`、packed `encoder_int8.safetensors` 加载路径；Linux 优先用 `torch._weight_int8pack_mm`，不可用时回退到分块反量化线性。
+- `Vidu-S3/scripts/export_cpu_text.py`：从 ModelScope 下载的 T5Gemma 分片生成 `models/local/text_encoder/encoder_int8.safetensors`。
+- `Vidu-S3/configs/engine/avatar_mini_infer.yaml`：文本编码器改为 `device: cpu`、`pipeline_parallel: false`、`cpu_int8_from_layer: 0`、`packed_encoder: local/text_encoder/encoder_int8.safetensors`、`attn_implementation: eager`。
+- `engine/runtime/front.py`、`engine/runtime/backbone.py`、`engine/apps/video_server.py`：CPU 文本编码器不占用 refiner GPU、不注册 GPU 分时 hook，也不再强制创建 `--text-socket`。
+- `engine/apps/validate_transformers.py`：离线 CLI 从 YAML 读取 text_encoder 配置，可选依赖元数据缺失时写入 `null`。
+- `engine/transformer/modules/attention.py`：无 FlashAttention/SageAttention 扩展时自动回退 PyTorch SDPA，适配 SM80。
+- `engine/transformer/triton_ops/rope.py`：`GRIDS` 改为扁平 constexpr，兼容 Triton 3.4 与 3.6。
+- 工程内补充了测试环境：`.venv-a800/`（A800 推理）和 `.venv-cpu-text/`（纯 CPU 文本编码器验证）。
+
+### 已完成的验证
+
+1. Vidu 官方 `avatar-mini/backbone/quantized`（4 份分片）和 `refiner/avatar/quantized`（3 份分片）全部下载并通过 SHA-256 校验。
+2. ModelScope 的 `google/t5gemma-9b-9b-prefixlm-it` 9 个 BF16 分片 + tokenizer 全部下载并通过 SHA-256 校验。
+3. 生成 `encoder_int8.safetensors`，大小 8.61 GiB；CPU 加载耗时约 1.22 秒，单条 prompt 编码约 0.33 秒，输出 BF16 `(1, 7, 3584)`。
+4. 2 卡 A800 端到端最小 Avatar 推理通过：`prepare_inputs`（含 CPU INT8 T5Gemma）约 3.4 秒，生成 1 秒 768×1376/24 FPS 视频并通过工程内置校验。
+
+示例命令：
+
+```bash
+cd /root/paddlejob/workspace/env_run/denos-s3/Vidu_S3_Avatar_Mini_test/Vidu-S3
+CUDA_VISIBLE_DEVICES=0,1 VIDU_NPROC=2 HF_HUB_OFFLINE=1   ../.venv-a800/bin/python -m engine.apps.offline_inference avatar   --variant mini --model-root ../models --duration 1   --image assets/avatar_example_image.png   --audio assets/avatar_example_audio.wav   --prompt 'A person faces the camera and speaks.'   --output ../testcases/runs/cpu_text_smoke.mp4
+```

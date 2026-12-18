@@ -6,7 +6,7 @@ from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
-from flash_attn import flash_attn_func
+from .attention import flash_attn_func
 from torch import Tensor, nn
 from torch.nn import functional as F
 

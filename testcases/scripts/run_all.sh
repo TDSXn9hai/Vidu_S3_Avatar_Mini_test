@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Run the five avatar test cases sequentially on GPU 0 and 2.
+# Run the five avatar test cases sequentially on GPU 0-3.
 # Usage: bash testcases/scripts/run_all.sh [case letters...]
 set -u
 
-ROOT=/root/paddlejob/workspace/env_run/vidu
+ROOT=/root/paddlejob/workspace/env_run/denos-s3/Vidu_S3_Avatar_Mini_test
 CASES=("$@")
 if [ ${#CASES[@]} -eq 0 ]; then CASES=(A B C D E); fi
 
@@ -12,8 +12,8 @@ mkdir -p ../testcases/runs
 
 for c in "${CASES[@]}"; do
   case "$c" in
-    A) IMG=../avatar_example.png ;;
-    B) IMG=../testcases/images/全身女1.png ;;
+    A) IMG=../testcases/images/avatar_example.png ;;
+    B) IMG=../testcases/images/半身女1.png ;;
     C) IMG=../testcases/images/半身男1.png ;;
     D) IMG=../testcases/images/半身男2.png ;;
     E) IMG=../testcases/images/半身女2.png ;;
@@ -26,8 +26,8 @@ for c in "${CASES[@]}"; do
   OUT=../testcases/runs/case$c
   mkdir -p "$OUT"
   echo "=== case$c start $(date +%H:%M:%S)"
-  CUDA_VISIBLE_DEVICES=0,2 VIDU_NPROC=2 HF_HUB_OFFLINE=1 \
-    PYTHON=../.venv/bin/python timeout 2400 bash scripts/run_avatar.sh --variant mini \
+  CUDA_VISIBLE_DEVICES=0,1,2,3 VIDU_NPROC=4 HF_HUB_OFFLINE=1 \
+    PYTHON=../.venv-a800/bin/python timeout 2400 bash scripts/run_avatar.sh --variant mini \
     --model-root ../models \
     --image "$IMG" \
     --audio ../testcases/audio/case$c.wav \

@@ -72,7 +72,9 @@ def _waveform_bytes(waveform: torch.Tensor) -> bytes:
 
 def _run(args, cfg: dict, device: torch.device) -> None:
     rank_zero = dist.get_rank() == 0
-    pipeline_text = args.text_socket is not None and cfg["text_encoder"].get("pipeline_parallel", False)
+    text_cfg = cfg["text_encoder"]
+    text_on_cpu = str(text_cfg.get("device", "")).lower() == "cpu" or bool(text_cfg.get("packed_encoder"))
+    pipeline_text = args.text_socket is not None and text_cfg.get("pipeline_parallel", False) and not text_on_cpu
     command_group = dist.new_group(backend="gloo")
     preset = int(cfg.get("resolution", {}).get("backbone", 512))
     seed = int(cfg.get("seed", 0))
@@ -91,12 +93,22 @@ def _run(args, cfg: dict, device: torch.device) -> None:
     vae.initialize()
     options = dict(cfg["refiner"], role="refiner", device=device, cp_group=dist.group.WORLD)
     refiner = build_vidu_s3_model(options, task="avatar")
+    text = None
     if args.text_socket is not None and (rank_zero or not pipeline_text):
-        text = T5GemmaTextEncoder.from_config(dict(cfg["text_encoder"], device=str(device)))
+        if text_on_cpu:
+            text_cfg = dict(text_cfg)
+            packed = text_cfg.get("packed_encoder")
+            if packed and not Path(packed).is_absolute():
+                text_cfg["packed_encoder"] = str((Path(text_cfg["path"]) / packed) if Path(text_cfg["path"]).is_absolute()
+                                                  else (Path(__file__).resolve().parents[2] / packed))
+            text = T5GemmaTextEncoder.from_config(text_cfg)
+        else:
+            text = T5GemmaTextEncoder.from_config(dict(text_cfg, device=str(device)))
         text.encode("A person faces the camera.")
         text.encode("A person faces the camera. " * 64)
-        for gpu in range(4) if pipeline_text else (device,):
-            torch.cuda.synchronize(gpu)
+        if not text_on_cpu:
+            for gpu in range(4) if pipeline_text else (device,):
+                torch.cuda.synchronize(gpu)
 
     dist.barrier(group=command_group)
     text_conn = None
@@ -108,8 +120,9 @@ def _run(args, cfg: dict, device: torch.device) -> None:
             text_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             text_server.bind(args.text_socket)
             text_server.listen(1)
-            mode = "PP4" if pipeline_text else "TP4"
-            print(f"Avatar T5Gemma {mode} ready on the refiner GPUs", flush=True)
+            mode = "CPU-INT8" if text_on_cpu else ("PP4" if pipeline_text else "TP4")
+            where = "CPU" if text_on_cpu else "the refiner GPUs"
+            print(f"Avatar T5Gemma {mode} ready on {where}", flush=True)
         media = connect(args.media_socket)
         send_frame(media, {"kind": "front_ready"})
         print("Avatar refiner and streaming VAE ready", flush=True)
@@ -213,7 +226,7 @@ def _run(args, cfg: dict, device: torch.device) -> None:
                 deferred = pending[0]
 
     text_hooks = []
-    if args.text_socket is not None and not pipeline_text:
+    if args.text_socket is not None and not pipeline_text and not text_on_cpu:
         text_hooks = [
             layer.register_forward_hook(service_video_between_text_layers)
             for layer in text.encoder.layers[3::4]
@@ -247,7 +260,8 @@ def _run(args, cfg: dict, device: torch.device) -> None:
                     embedding, attention_mask = text.encode(msg["caption"], return_attention_mask=True)
                 if rank_zero:
                     if started_ns is not None:
-                        torch.cuda.synchronize(device)
+                        if not text_on_cpu:
+                            torch.cuda.synchronize(device)
                         print(
                             f"Avatar text timing requested_ns={msg['requested_ns']} "
                             f"started_ns={started_ns} ready_ns={time.monotonic_ns()}",

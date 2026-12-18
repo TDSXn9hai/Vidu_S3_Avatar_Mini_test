@@ -41,13 +41,16 @@ def build_phases(
         inverse_width = 1.0 / WIDTHS[0]
 
     if len(GRIDS):
+        # GRIDS is flattened as (frames, height, width, ...) for Triton 3.4 compatibility.
         time = tl.full((BLOCK,), 0, tl.int64)
         y = tl.full((BLOCK,), 0, tl.int64)
         x = tl.full((BLOCK,), 0, tl.int64)
         offset = 0
         frame_start = tl.cast(START, tl.int64)
-        for i in tl.static_range(len(GRIDS)):
-            frames, height, width = GRIDS[i]
+        for i in tl.static_range(len(GRIDS) // 3):
+            frames = GRIDS[3 * i]
+            height = GRIDS[3 * i + 1]
+            width = GRIDS[3 * i + 2]
             local = token - offset
             inside = (local >= 0) & (local < frames * height * width)
             if not PINNED:
@@ -145,6 +148,7 @@ def video_rotary(
     if head_dim <= 0 or head_dim % 16:
         raise ValueError("Video RoPE requires a positive head dimension divisible by 16")
     grids = tuple(tuple(grid) for grid in grids)
+    flat_grids = tuple(value for grid in grids for value in grid)
     tokens = sum(frames * height * width for frames, height, width in grids)
     widths = (head_dim // 4, 3 * head_dim // 8, 3 * head_dim // 8)
     cosine = torch.empty((tokens, head_dim // 2), device=device, dtype=torch.float32)
@@ -152,7 +156,7 @@ def video_rotary(
     if tokens:
         with torch.cuda.device(device):
             build_phases[(triton.cdiv(cosine.numel(), 256),)](
-                cosine, sine, start, tokens, widths, grids, mode, pinned, 1.0, math.log(256), 256,
+                cosine, sine, start, tokens, widths, flat_grids, mode, pinned, 1.0, math.log(256), 256,
                 num_warps=4, enable_fp_fusion=False,
             )
     return RotaryPhases(cosine, sine, widths)

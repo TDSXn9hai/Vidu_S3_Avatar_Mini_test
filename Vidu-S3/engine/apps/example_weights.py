@@ -29,11 +29,22 @@ class ExampleWeights:
         return self.root / "refiner" / task / "quantized"
 
     def check(self, task: str, variant: str) -> None:
+        cfg = {}
+        cfg_path = Path(__file__).resolve().parents[2] / "configs/engine" / (
+            f"{task}_mini_infer.yaml" if variant == "mini" else f"{task}_infer.yaml")
+        if cfg_path.is_file():
+            cfg = (yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}).get("text_encoder", {})
+        packed = cfg.get("packed_encoder")
         files = [self.video_vae, self.root / "lightvae/decoder.safetensors",
                  self.text_encoder / "config.json"]
         if not (self.text_encoder / "tokenizer.json").is_file():
             files.append(self.text_encoder / "tokenizer.model")
-        model_dirs = [self.text_encoder]
+        model_dirs = []
+        if packed:
+            packed_path = Path(packed)
+            files.append(packed_path if packed_path.is_absolute() else self.text_encoder / packed_path.name)
+        else:
+            model_dirs.append(self.text_encoder)
         if self.wav2vec:
             files.extend([self.wav2vec / "config.json", self.wav2vec / "preprocessor_config.json",
                           self.root / "audio_vae/config.json", self.root / "audio_vae/model.safetensors"])

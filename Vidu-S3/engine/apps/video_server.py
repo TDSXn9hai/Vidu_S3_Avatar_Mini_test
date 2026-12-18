@@ -96,7 +96,8 @@ class RuntimeSupervisor:
             env[GPU_LOAD_GATE] = str(gpu_gate)
         torchrun = [sys.executable, "-m", "torch.distributed.run", "--nproc_per_node", "4", "--standalone"]
         text_config = cfg["text_encoder"]
-        front_text = text_config.get("tensor_parallel") or text_config.get("pipeline_parallel")
+        text_on_cpu = str(text_config.get("device", "")).lower() == "cpu" or bool(text_config.get("packed_encoder"))
+        front_text = (text_config.get("tensor_parallel") or text_config.get("pipeline_parallel")) and not text_on_cpu
         text_args = ["--text-socket", self.text_socket] if front_text else []
         deadline = time.monotonic() + timeout_s
         self.front = subprocess.Popen(

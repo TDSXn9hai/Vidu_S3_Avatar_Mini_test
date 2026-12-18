@@ -141,7 +141,12 @@ def _run(args, cfg: dict, device: torch.device) -> None:
     with ExitStack() as cleanup:
         if rank_zero:
             if args.text_socket is None:
-                text = T5GemmaTextEncoder.from_config(cfg["text_encoder"])
+                text_cfg = dict(cfg["text_encoder"])
+                if text_cfg.get("packed_encoder") and not Path(text_cfg["packed_encoder"]).is_absolute():
+                    path = Path(text_cfg.get("path", "local/text_encoder"))
+                    text_cfg["packed_encoder"] = str((path / text_cfg["packed_encoder"]) if path.is_absolute()
+                                                     else (Path(__file__).resolve().parents[2] / text_cfg["packed_encoder"]))
+                text = T5GemmaTextEncoder.from_config(text_cfg)
                 encode_prompt = partial(text.encode, return_attention_mask=True)
             dac = DacAudioVAE.from_config(cfg["audio_vae"])
             if (dac.sample_rate, dac.downsampling_ratio) != (AVATAR_AUDIO_RATE, 960):

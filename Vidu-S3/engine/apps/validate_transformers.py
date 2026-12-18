@@ -56,6 +56,10 @@ def stage(report: dict, name: str):
     print(json.dumps({"rank": dist.get_rank(), "stage_complete": result}), flush=True)
 
 
+def detailed(report: dict, name: str, seconds: float) -> None:
+    report.setdefault("timings", []).append({"name": name, "seconds": round(seconds, 6)})
+
+
 def inspect_tensor(report: dict, name: str, value: torch.Tensor) -> None:
     if not torch.isfinite(value).all().item():
         raise ValueError(f"{name} contains non-finite values")
@@ -100,7 +104,7 @@ def load_editing_video(video: Path, resolution: str, frame_limit: int | None) ->
     return torch.cat(batches).permute(1, 0, 2, 3).unsqueeze(0)
 
 
-def prepare_inputs(args, avatar_reference_timeline: tuple[AvatarReferenceChange, ...] = ()) -> dict:
+def prepare_inputs(args, avatar_reference_timeline: tuple[AvatarReferenceChange, ...] = (), report: dict | None = None) -> dict:
     root = args.model_root
     if args.task == "avatar":
         duration = args.duration
@@ -120,11 +124,34 @@ def prepare_inputs(args, avatar_reference_timeline: tuple[AvatarReferenceChange,
         if args.task == "editing" and len(parse_prompt_timeline(prompt)) != 1:
             raise ValueError("Editing uses one static prompt; multi-segment timelines are supported for Avatar")
         timeline = parse_prompt_timeline(prompt, duration=duration)
-    text = T5GemmaTextEncoder(str(args.text_encoder), device=list(range(torch.cuda.device_count())),
-                              dtype="bf16", pipeline_parallel=True)
+    repo_root = Path(__file__).resolve().parents[2]
+    cfg_path = repo_root / "configs/engine" / (f"{args.task}_mini_infer.yaml" if args.variant == "mini" else f"{args.task}_infer.yaml")
+    text_cfg = {}
+    if cfg_path.is_file():
+        import yaml
+        text_cfg = dict((yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}).get("text_encoder", {}))
+    if text_cfg.get("device") in ("cpu", "CPU") or text_cfg.get("packed_encoder"):
+        text_cfg["path"] = str(args.text_encoder)
+        packed = text_cfg.get("packed_encoder")
+        if packed:
+            packed = Path(packed)
+            if not packed.is_absolute():
+                packed = args.text_encoder / packed.name
+            text_cfg["packed_encoder"] = str(packed)
+        text = T5GemmaTextEncoder.from_config(text_cfg)
+    else:
+        text = T5GemmaTextEncoder(
+            str(args.text_encoder),
+            device=list(range(torch.cuda.device_count())),
+            dtype="bf16",
+            pipeline_parallel=True,
+        )
     prompts = [segment.prompt for segment in timeline]
+    t0 = time.perf_counter()
     hidden, mask = text.encode(prompts[0] if len(prompts) == 1 else prompts, return_attention_mask=True)
     hidden, mask = hidden.cpu(), mask.cpu()
+    if report is not None:
+        detailed(report, "text_encode", time.perf_counter() - t0)
     captions = []
     for index, segment in enumerate(timeline):
         tokens = int(mask[index].sum().item())
@@ -141,6 +168,7 @@ def prepare_inputs(args, avatar_reference_timeline: tuple[AvatarReferenceChange,
         hr_image = load_image(args.image, 2 * height, 2 * width)
         reference_paths = dict.fromkeys(path for change in avatar_reference_timeline for path in change.images)
         reference_pixels = {path: load_avatar_reference(path, args.resolution) for path in reference_paths}
+        t0 = time.perf_counter()
         audio = load_audio(args.audio)
         samples = round(48000 * args.duration)
         if audio.shape[-1] < samples:
@@ -149,6 +177,8 @@ def prepare_inputs(args, avatar_reference_timeline: tuple[AvatarReferenceChange,
         dac = DacAudioVAE.from_config({"path": str(root / "audio_vae"), "device": "cpu", "dtype": "fp32"})
         speech = Wav2Vec2Encoder(str(args.wav2vec), device="cpu", dtype="bf16")
         features = _build_avatar_audio(audio, args.duration, dac, speech, torch.device("cpu"))
+        if report is not None:
+            detailed(report, "audio_encode", time.perf_counter() - t0)
         dac.release()
         speech.release()
         audio_ref, speech_cond = features[:, :64], features[:, 64:]
@@ -175,14 +205,19 @@ def encode_pixels(args, data: dict, device: torch.device, report: dict) -> None:
                         encoder_only=True, parallel=True, dtype="bf16")
     vae.initialize()
     if args.task == "avatar":
+        t0 = time.perf_counter()
         data["source_latent"] = vae.encode_single_image(data["pixels"].to(device)).transpose(1, 2).cpu()
         data["hr_reference"] = vae.encode_single_image(data["hr_image"].to(device)).transpose(1, 2).cpu()
+        detailed(report, "image_vae_encode", time.perf_counter() - t0)
         inspect_tensor(report, "initial_hr_reference", data["hr_reference"])
         references = {}
+        t_ref = time.perf_counter()
         for index, (path, pixels) in enumerate(data["reference_pixels"].items()):
             latent = vae.encode_single_image(pixels.to(device)).transpose(1, 2)
             inspect_tensor(report, f"avatar_reference_latent_{index}", latent)
             references[path] = latent
+        if data["reference_pixels"]:
+            detailed(report, "reference_vae_encode", time.perf_counter() - t_ref)
         data["reference_latents"] = references
     else:
         data["source_latent"] = vae.encode_only(data["pixels"]).transpose(1, 2).cpu()
@@ -204,7 +239,11 @@ def generate_low_res(args, data: dict, device: torch.device, report: dict) -> li
     options = {"role": "backbone", "variant": args.variant, "path": str(args.backbone),
                "device": device, "dtype": "bf16", "gemm_backend": args.backbone_gemm_backend}
     options["tp_group" if args.variant == "pro" else "cp_group"] = dist.group.WORLD
+    t0 = time.perf_counter()
     model = build_vidu_s3_model(options, task=args.task)
+    torch.cuda.synchronize(device)
+    if dist.get_rank() == 0:
+        detailed(report, "backbone_load", time.perf_counter() - t0)
     caption = data["captions"][0]
     if args.task == "avatar":
         request = ViduS3AvatarBackboneRequest(
@@ -255,7 +294,13 @@ def generate_low_res(args, data: dict, device: torch.device, report: dict) -> li
             report["prompt_changes"].append(change)
             print(json.dumps({"rank": dist.get_rank(), "prompt_change": change}), flush=True)
             previous_caption = caption_index
+        t0 = time.perf_counter()
         output = model.infer(request)
+        torch.cuda.synchronize(device)
+        elapsed = time.perf_counter() - t0
+        if dist.get_rank() == 0:
+            detailed(report, "backbone_chunk", elapsed)
+            report.setdefault("backbone_chunks", []).append({"index": index, "seconds": round(elapsed, 6)})
         inspect_tensor(report, f"backbone_{index}", output.video_latent)
         results.append(output.video_latent.cpu())
         request = replace(request, mode="decode")
@@ -267,6 +312,7 @@ def generate_low_res(args, data: dict, device: torch.device, report: dict) -> li
 
 
 def refine_decode(args, data: dict, low_res: list[torch.Tensor], device: torch.device, report: dict):
+    t0 = time.perf_counter()
     vae = WVAEProcessor(str(args.video_vae), parallel=True,
                         use_light_decoder=True, studentPath=str(args.model_root / "lightvae/decoder.safetensors"),
                         pruning_rate=0.75, use_ema=True, decoder_only=False, dtype="bf16")
@@ -275,6 +321,9 @@ def refine_decode(args, data: dict, low_res: list[torch.Tensor], device: torch.d
         "role": "refiner", "path": str(args.refiner), "gemm_backend": args.refiner_gemm_backend,
         "device": device, "dtype": "bf16", "cp_group": dist.group.WORLD,
     }, task=args.task)
+    torch.cuda.synchronize(device)
+    if dist.get_rank() == 0:
+        detailed(report, "refiner_load", time.perf_counter() - t0)
     avatar = args.task == "avatar"
     windows = [torch.cat(low_res[:2], dim=2), *low_res[2:]] if avatar else low_res
     reference = data["hr_reference"] if avatar else None
@@ -289,16 +338,37 @@ def refine_decode(args, data: dict, low_res: list[torch.Tensor], device: torch.d
             )
         else:
             request = ViduS3EditingRefinerRequest(window, reference, start, args.seed)
+        t_ref = time.perf_counter()
         refined = model.infer(request).video_latent
+        torch.cuda.synchronize(device)
+        ref_elapsed = time.perf_counter() - t_ref
         inspect_tensor(report, f"refiner_{index}_start_{start}", refined)
+        t_dec = time.perf_counter()
         frames = vae.streaming_decode_chunk(refined[0])
+        torch.cuda.synchronize(device)
+        dec_elapsed = time.perf_counter() - t_dec
         inspect_tensor(report, f"decoded_{index}", frames)
         expected = 1 + 4 * (refined.shape[2] - 1) if index == 0 else 4 * refined.shape[2]
         if frames.shape[0] != expected:
             raise ValueError(f"VAE chunk {index}: got {frames.shape[0]} frames, expected {expected}")
+        fb_elapsed = 0.0
         if index + 1 < len(windows):
+            t_fb = time.perf_counter()
             reference = vae.encode_single_image(frames[-1:]).transpose(1, 2)
+            torch.cuda.synchronize(device)
+            fb_elapsed = time.perf_counter() - t_fb
             inspect_tensor(report, f"feedback_{index}", reference)
+        if dist.get_rank() == 0:
+            detailed(report, "refiner_window", ref_elapsed)
+            detailed(report, "vae_decode", dec_elapsed)
+            if index + 1 < len(windows):
+                detailed(report, "vae_feedback_encode", fb_elapsed)
+            report.setdefault("refiner_windows", []).append({
+                "index": index, "start": start, "seconds": round(ref_elapsed, 6),
+                "vae_decode_seconds": round(dec_elapsed, 6),
+                "vae_feedback_encode_seconds": round(fb_elapsed, 6),
+                "frames": int(frames.shape[0]),
+            })
         if dist.get_rank() == 0:
             decoded.append(frames.cpu())
         start += window.shape[2]
@@ -458,13 +528,18 @@ def main() -> None:
     if dist.get_world_size() not in (1, 2, 4):
         raise ValueError("Validation requires one, two or four torchrun ranks")
     started = time.perf_counter()
+    def optional_version(name: str):
+        try:
+            return importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            return None
     report = {"rank": dist.get_rank(), "stages": [], "tensors": [], "prompt_changes": [], "torch": torch.__version__,
               "cuda": torch.version.cuda, "gpu": torch.cuda.get_device_name(device),
-              "libraries": {name: importlib.metadata.version(name)
+              "libraries": {name: optional_version(name)
                             for name in ("triton", "sageattention", "flash-attn", "transformers", "safetensors")}}
     preprocess_group = dist.new_group(backend="gloo")
     with stage(report, "prepare_inputs"):
-        payload = [prepare_inputs(args, avatar_reference_timeline) if dist.get_rank() == 0 else None]
+        payload = [prepare_inputs(args, avatar_reference_timeline, report) if dist.get_rank() == 0 else None]
         # Leave all four GPUs available to rank zero while T5Gemma runs.
         dist.barrier(group=preprocess_group)
         dist.broadcast_object_list(payload, src=0, device=device)
@@ -479,7 +554,9 @@ def main() -> None:
     reports = [None] * dist.get_world_size()
     dist.all_gather_object(reports, report)
     if dist.get_rank() == 0:
+        t_save = time.perf_counter()
         media = save_result(args, data, frames)
+        detailed(report, "output_mux", time.perf_counter() - t_save)
         source_root = Path(__file__).resolve().parents[1]
         source_hashes = {str(path.relative_to(source_root)): hashlib.sha256(path.read_bytes()).hexdigest()
                          for path in sorted(source_root.rglob("*.py"))}

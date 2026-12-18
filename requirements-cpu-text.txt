@@ -1,0 +1,7 @@
+# Minimal CPU-only environment for packing and testing the T5Gemma encoder.
+torch==2.8.0
+transformers>=4.57.1,<4.58
+safetensors>=0.4.3
+huggingface-hub>=0.34,<1.0
+numpy>=2.2.1
+pyyaml>=6,<7

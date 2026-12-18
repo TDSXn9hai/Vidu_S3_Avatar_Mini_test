@@ -1,27 +1,45 @@
 """Attention for Avatar and Refiner, with FlashAttention on data center Blackwell."""
 
 import torch
-from flash_attn import flash_attn_func
-from sageattention import sageattn_qk_int8_pv_fp8_cuda, sageattn_qk_int8_pv_fp8_cuda_sm90
+import torch.nn.functional as F
 from torch import Tensor
+
+try:
+    from flash_attn import flash_attn_func
+except (ImportError, OSError):
+    def flash_attn_func(q, k, v, *, causal=False):
+        out = F.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), is_causal=causal,
+        )
+        return out.transpose(1, 2).contiguous()
+
+try:
+    from sageattention import sageattn_qk_int8_pv_fp8_cuda, sageattn_qk_int8_pv_fp8_cuda_sm90
+    HAS_SAGE = True
+except (ImportError, OSError):
+    HAS_SAGE = False
+    def sageattn_qk_int8_pv_fp8_cuda(*args, **kwargs):
+        raise RuntimeError("SageAttention is unavailable; install sageattention for SM89+ or use the SM80 fallback")
+    def sageattn_qk_int8_pv_fp8_cuda_sm90(*args, **kwargs):
+        raise RuntimeError("SageAttention is unavailable; install sageattention for SM90")
 
 
 def sage_attention(q: Tensor, k: Tensor, v: Tensor, *, tensor_layout: str = "NHD") -> Tensor:
     capability = torch.cuda.get_device_capability(q.device)
     with torch.cuda.device(q.device):
-        if capability == (9, 0):
+        if capability == (9, 0) and HAS_SAGE:
             return sageattn_qk_int8_pv_fp8_cuda_sm90(
                 q, k, v, tensor_layout=tensor_layout, is_causal=False,
                 qk_quant_gran="per_thread", pv_accum_dtype="fp32+fp32", smooth_k=True,
             )
-        if capability in ((8, 9), (12, 0), (12, 1)):
+        if capability in ((8, 9), (12, 0), (12, 1)) and HAS_SAGE:
             # Sage's supported Blackwell quantizer uses per-warp Q/K blocks.
             granularity = "per_thread" if capability == (8, 9) else "per_warp"
             return sageattn_qk_int8_pv_fp8_cuda(
                 q, k, v, tensor_layout=tensor_layout, is_causal=False,
                 qk_quant_gran=granularity, pv_accum_dtype="fp32+fp32", smooth_k=True, smooth_v=False,
             )
-        if capability in ((8, 0), (10, 0), (10, 3)):
+        if capability in ((8, 0), (8, 9), (9, 0), (10, 0), (10, 3), (12, 0), (12, 1)):
             # Ampere and data center Blackwell fall back to FlashAttention (Sage's FP8 kernels need SM89+).
             if tensor_layout == "NHD":
                 return flash_attn_func(q, k, v, causal=False)

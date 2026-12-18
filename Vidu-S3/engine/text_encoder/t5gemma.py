@@ -1,12 +1,92 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import sys
+import threading
 
 import torch
 from transformers import AutoConfig, AutoTokenizer
 from transformers.models.t5gemma.modeling_t5gemma import T5GemmaEncoderModel
 
 _DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
+
+
+def _pack_rows(weight):
+    """Symmetric, row-wise INT8 packing with bounded scratch, compatible with Linux/Windows CPU."""
+    if weight.is_meta:
+        return weight.to(dtype=torch.int8), weight.new_empty(weight.size(0), dtype=torch.bfloat16)
+    if weight.device.type != "cpu" or weight.dtype != torch.bfloat16:
+        raise ValueError("CPU INT8 text requires BF16 CPU weights")
+    weight = weight.detach()
+    packed = torch.empty(weight.shape, dtype=torch.int8, device="cpu")
+    scale = torch.empty(weight.size(0), dtype=torch.bfloat16, device="cpu")
+    for row in range(0, weight.size(0), 512):
+        rows = slice(row, row + 512)
+        q = weight[rows].float()
+        scale[rows] = q.abs().amax(dim=1).clamp_min_(1e-12).div_(127)
+        packed[rows].copy_(q.div_(scale[rows, None]).round_().clamp_(-127, 127))
+    return packed, scale
+
+
+class _CpuInt8Embedding(torch.nn.Module):
+    def __init__(self, embedding):
+        super().__init__()
+        weight, scale = _pack_rows(embedding.weight)
+        self.register_buffer("weight", weight)
+        self.register_buffer("scale", scale)
+
+    def forward(self, ids):
+        return self.weight[ids].bfloat16() * self.scale[ids].unsqueeze(-1)
+
+
+_scratch = threading.local()
+
+
+def _windows_int8_projection(flat, packed):
+    """Bounded-memory Linux fallback for PyTorch builds without _weight_int8pack_mm."""
+    capacity = 2048 * 3584
+    width = packed.size(1)
+    rows = max(1, capacity // width)
+    if not hasattr(_scratch, "fp32") or _scratch.fp32.numel() < width:
+        size = max(width, capacity)
+        with torch.inference_mode(False):
+            _scratch.fp32 = torch.empty(size, dtype=torch.float32, device="cpu")
+            _scratch.bf16 = torch.empty(size, dtype=torch.bfloat16, device="cpu")
+    chunks = []
+    for block in packed.split(rows):
+        tmp = _scratch.fp32[:block.numel()].view_as(block)
+        weight = _scratch.bf16[:block.numel()].view_as(block)
+        weight.copy_(tmp.copy_(block))
+        chunks.append(torch.nn.functional.linear(flat, weight))
+    return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=-1)
+
+
+class _CpuInt8Linear(torch.nn.Module):
+    def __init__(self, layer):
+        super().__init__()
+        if layer.bias is not None:
+            raise ValueError("CPU INT8 text requires bias-free linear layers")
+        if sys.platform != "win32" and not hasattr(torch, "_weight_int8pack_mm"):
+            raise RuntimeError("CPU INT8 text requires torch._weight_int8pack_mm")
+        weight, scale = _pack_rows(layer.weight)
+        self.register_buffer("weight", weight)
+        self.register_buffer("scale", scale)
+
+    def forward(self, x):
+        flat = x.reshape(-1, x.size(-1)).contiguous()
+        if sys.platform == "win32" or not hasattr(torch, "_weight_int8pack_mm"):
+            y = _windows_int8_projection(flat, self.weight).mul_(self.scale)
+        else:
+            y = torch._weight_int8pack_mm(flat, self.weight, self.scale)
+        return y.view(*x.shape[:-1], self.weight.size(0))
+
+
+def _pack_text_layers(module):
+    for name, child in module.named_children():
+        if isinstance(child, torch.nn.Linear):
+            setattr(module, name, _CpuInt8Linear(child))
+        else:
+            _pack_text_layers(child)
 
 
 class _EncoderOnlyModel(T5GemmaEncoderModel):
@@ -92,6 +172,8 @@ class T5GemmaTextEncoder:
         compile: bool = False,
         tensor_parallel: bool = False,
         pipeline_parallel: bool = False,
+        cpu_int8_from_layer: int | None = None,
+        packed_encoder: str | None = None,
     ) -> None:
         if tensor_parallel and pipeline_parallel:
             raise ValueError("Choose one T5Gemma parallel mode")
@@ -117,6 +199,10 @@ class T5GemmaTextEncoder:
                 device = device[0]
             self.device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
         self.dtype = _DTYPES[dtype.lower()] if isinstance(dtype, str) else dtype
+        if cpu_int8_from_layer is not None and (
+            self.device.type != "cpu" or self.dtype != torch.bfloat16 or tensor_parallel or compile
+        ):
+            raise ValueError("INT8 packing requires a single eager BF16 CPU encoder")
         self.max_length = max_length
 
         load_kwargs = {
@@ -132,6 +218,31 @@ class T5GemmaTextEncoder:
         if config.is_encoder_decoder or tensor_parallel or pipeline_parallel:
             config.is_encoder_decoder = False
             model_cls = _EncoderOnlyModel
+        if packed_encoder is not None:
+            if cpu_int8_from_layer != 0 or pipeline_parallel:
+                raise ValueError("Packed text requires full INT8 on CPU")
+            from safetensors import safe_open
+            from transformers.models.t5gemma.modeling_t5gemma import T5GemmaRotaryEmbedding
+
+            config.encoder._attn_implementation = attn_implementation
+            with torch.device("meta"):
+                self.encoder = model_cls(config).encoder.bfloat16()
+                self.pack_cpu_int8(0)
+            try:
+                self.encoder.rotary_emb = T5GemmaRotaryEmbedding(config.encoder, device="cpu")
+            except TypeError:
+                # transformers 5.x no longer accepts device= and places buffers lazily.
+                self.encoder.rotary_emb = T5GemmaRotaryEmbedding(config.encoder)
+            with safe_open(packed_encoder, framework="pt", device="cpu") as f:
+                if (f.metadata() or {}).get("format") != "vidu-t5-int8-v1":
+                    raise ValueError("Unknown packed text format")
+                state = {k: f.get_tensor(k) for k in f.keys()}
+                for key, buf in self.encoder.state_dict().items():
+                    if key not in state or state[key].dtype != buf.dtype:
+                        raise ValueError(f"Invalid packed tensor: {key}")
+                self.encoder.load_state_dict(state, assign=True, strict=True)
+            self.encoder.eval().requires_grad_(False)
+            return
         if tensor_parallel:
             load_kwargs["tp_plan"] = "auto"
         model = model_cls.from_pretrained(
@@ -147,8 +258,18 @@ class T5GemmaTextEncoder:
             self.encoder = _PipelineEncoder(self.encoder, pipeline_devices)
         elif not tensor_parallel:
             self.encoder.to(self.device)
+        if cpu_int8_from_layer is not None:
+            self.pack_cpu_int8(cpu_int8_from_layer)
         if compile:
             self.encoder = torch.compile(self.encoder)
+
+    def pack_cpu_int8(self, first_layer):
+        if type(first_layer) is not int or not 0 <= first_layer < len(self.encoder.layers):
+            raise ValueError("Expected a zero-based T5Gemma encoder layer index")
+        if first_layer == 0 and not isinstance(self.encoder.embed_tokens, _CpuInt8Embedding):
+            self.encoder.embed_tokens = _CpuInt8Embedding(self.encoder.embed_tokens)
+        for layer in self.encoder.layers[first_layer:]:
+            _pack_text_layers(layer)
 
     @torch.inference_mode()
     def encode(
